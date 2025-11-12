@@ -1,0 +1,14 @@
+# Temel imaj olarak Python Alpine kullanıyoruz
+FROM python:3.10-alpine
+
+# Çalışma dizinini ayarlama
+WORKDIR /app
+
+# Gerekli kütüphaneleri yükleme (requests)
+RUN pip install requests
+
+# Test scriptini kopyalama
+COPY auto-test.py .
+
+# Gerekirse, manuel script'i de kopyala
+COPY manual-input.sh .

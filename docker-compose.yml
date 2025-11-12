@@ -1,0 +1,124 @@
+version: '3.8'
+
+services:
+  # 1. Veritabanı Servisi (PostgreSQL/TimescaleDB)
+  postgres_db:
+    image: timescale/timescaledb:latest-pg15
+    container_name: postgres_db
+    restart: always
+    environment:
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: air_quality_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d air_quality_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # 2. Zookeeper Servisi
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+
+  # 3. Kafka Broker Servisi
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: 'zookeeper:2181'
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+    healthcheck: 
+      test: ["CMD-SHELL", "echo 'exit' | nc kafka 29092 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # 4. Ingestion (Veri Alma) Servisi - API
+  ingestion_service:
+    build:
+      context: ./backend/ingestion_service
+      dockerfile: Dockerfile
+    container_name: ingestion_service
+    ports:
+      - "8000:8000"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres_db:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER: kafka:29092
+    healthcheck: 
+      test: ["CMD-SHELL", "curl --fail http://ingestion_service:8000 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # 5. Processing (İşleme/Anomali Tespiti) Servisi - Tüketici
+  processing_service:
+    build:
+      context: ./backend/processing_service
+      dockerfile: Dockerfile
+    container_name: processing_service
+    depends_on:
+      ingestion_service:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER: kafka:29092
+      KAFKA_TOPIC: raw_air_data
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+      POSTGRES_HOST: postgres_db
+      POSTGRES_DB: air_quality_db
+      POSTGRES_PORT: 5432
+    command: sh -c "sleep 15 && python processor.py" 
+
+  # 6. Frontend Servisi (VOLUME MOUNT EKLENDİ)
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: frontend
+    depends_on:
+      ingestion_service:
+        condition: service_healthy
+    ports:
+      - "5173:5173" 
+    # YENİ VOLUME AYARLARI: Kütüphane önbellekleme sorununu çözer
+    volumes:
+      - ./frontend/src:/app/src
+      - /app/node_modules # Node modüllerini dışlar, böylece konteyner içinde kalır
+
+  # 7. Test/Veri Besleme Servisi
+  data_feeder:
+    build:
+      context: .
+      dockerfile: Dockerfile.feeder
+    container_name: data_feeder
+    depends_on:
+      processing_service:
+        condition: service_started 
+    command: python auto-test.py --duration 30 --rate 10 --anomaly-chance 30
+    environment:
+      API_URL: http://ingestion_service:8000/api/v1/data/ingest
+
+volumes:
+  postgres_data:
